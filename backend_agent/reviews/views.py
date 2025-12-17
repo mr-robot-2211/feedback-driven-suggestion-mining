@@ -5,6 +5,7 @@ No database, no models - just immediate training on feedback
 
 import pandas as pd
 import logging
+import uuid
 from django.conf import settings
 from rest_framework import status
 from rest_framework.decorators import api_view, parser_classes
@@ -13,6 +14,8 @@ from rest_framework.response import Response
 from .openrouter_service import (
     extract_suggestion, cluster_suggestions, OpenRouterServiceError
 )
+from .agent_service import create_agent_service, AgentService
+from .memory_manager import get_memory_manager
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +28,43 @@ FEEDBACK_HISTORY = []
 # Safety check: ensure the initial prompt has the review_text placeholder
 if "{review_text}" not in CURRENT_EXTRACTION_PROMPT:
     CURRENT_EXTRACTION_PROMPT = f"{CURRENT_EXTRACTION_PROMPT}\n\nReview text: {{review_text}}\n\nSuggestion:"
+
+
+def get_session_id(request) -> str:
+    """Get or create session ID for user-specific memory."""
+    # Try to get session ID from request headers or data
+    session_id = request.headers.get('X-Session-ID') or request.data.get('session_id')
+    
+    if not session_id:
+        # Try to get from Django session
+        if hasattr(request, 'session'):
+            session_id = request.session.get('agent_session_id')
+        
+        # Create new session ID if none exists
+        if not session_id:
+            session_id = str(uuid.uuid4())
+            if hasattr(request, 'session'):
+                request.session['agent_session_id'] = session_id
+    
+    return session_id
+
+
+def get_memory_preference(request) -> bool:
+    """Get memory usage preference from request."""
+    # Check request data first
+    use_memory = request.data.get('use_memory', False)
+    
+    # Convert string values to boolean
+    if isinstance(use_memory, str):
+        use_memory = use_memory.lower() in ('true', '1', 'yes', 'on')
+    
+    # Check session preference if available
+    if hasattr(request, 'session'):
+        session_pref = request.session.get('agent_use_memory')
+        if session_pref is not None:
+            use_memory = session_pref
+    
+    return bool(use_memory)
 
 def improve_prompt_with_comprehensive_feedback(current_prompt: str, feedback_data: list) -> str:
     """
@@ -164,17 +204,17 @@ def upload_csv(request):
         if not csv_file.name.endswith('.csv'):
             return Response({'error': 'File must be a CSV'}, status=status.HTTP_400_BAD_REQUEST)
         
-        # Clear existing data
-        REVIEWS_STORAGE = []
-        FEEDBACK_HISTORY = []
-        
         # Read CSV
         df = pd.read_csv(csv_file)
         
-        # Create review records in memory
+        # Calculate next ID (preserve existing reviews)
+        next_id = max([r['id'] for r in REVIEWS_STORAGE], default=0) + 1
+        
+        # Create review records in memory (append to existing)
+        new_reviews_count = 0
         for idx, row in df.iterrows():
             review = {
-                'id': idx + 1,
+                'id': next_id + idx,
                 'text': str(row.iloc[0]),  # First column is the review text
                 'extracted_suggestion': '',
                 'verdict': None,
@@ -187,9 +227,10 @@ def upload_csv(request):
                 'updated_at': pd.Timestamp.now().isoformat()
             }
             REVIEWS_STORAGE.append(review)
+            new_reviews_count += 1
         
         return Response({
-            'message': f'Successfully uploaded {len(REVIEWS_STORAGE)} reviews',
+            'message': f'Successfully uploaded {new_reviews_count} new reviews. Total reviews: {len(REVIEWS_STORAGE)}',
             'reviews': REVIEWS_STORAGE
         }, status=status.HTTP_200_OK)
         
@@ -199,7 +240,7 @@ def upload_csv(request):
 
 @api_view(['POST'])
 def extract_suggestions(request):
-    """Extract suggestions from all reviews using current prompt"""
+    """Extract suggestions from all reviews using current prompt with optional memory"""
     global REVIEWS_STORAGE
     
     try:
@@ -207,16 +248,51 @@ def extract_suggestions(request):
             return Response({'error': 'No reviews found. Upload CSV first.'}, status=status.HTTP_404_NOT_FOUND)
         
         selected_model = request.data.get('model', settings.DEFAULT_MODEL)
+        
+        # Check request data first, then session for memory preference
+        use_memory = request.data.get('use_memory', False)
+        if isinstance(use_memory, str):
+            use_memory = use_memory.lower() in ('true', '1', 'yes', 'on')
+        
+        # If not in request, check session
+        if not use_memory:
+            use_memory = get_memory_preference(request)
+        
+        session_id = get_session_id(request) if use_memory else None
+        
+        logger.info(f"Extraction request - use_memory: {use_memory}, session_id: {session_id}, model: {selected_model}")
+        
+        # Create agent service with memory if enabled
+        agent_service = create_agent_service(
+            use_memory=use_memory,
+            session_id=session_id,
+            model=selected_model
+        )
+        
         processed_count = 0
         
         # Extract suggestions for all reviews
         for review in REVIEWS_STORAGE:
             try:
-                suggestion = extract_suggestion(
-                    review['text'], 
-                    model=selected_model, 
-                    custom_prompt=CURRENT_EXTRACTION_PROMPT
-                )
+                # Use custom model if selected
+                if selected_model == 'custom_model':
+                    from model_loader.model_loader import get_model
+                    # For custom model, we'll use a different approach
+                    # This is a placeholder - you might want to implement custom model inference here
+                    suggestion = f"[Custom Model] Extracted from: {review['text'][:50]}..."
+                else:
+                    # Use agent service with memory if enabled
+                    if use_memory:
+                        suggestion = agent_service.extract_suggestion_with_memory(
+                            review['text'],
+                            custom_prompt=CURRENT_EXTRACTION_PROMPT
+                        )
+                    else:
+                        suggestion = extract_suggestion(
+                            review['text'], 
+                            model=selected_model, 
+                            custom_prompt=CURRENT_EXTRACTION_PROMPT
+                        )
                 review['extracted_suggestion'] = suggestion
                 review['updated_at'] = pd.Timestamp.now().isoformat()
                 processed_count += 1
@@ -228,7 +304,10 @@ def extract_suggestions(request):
             try:
                 suggestions = [r['extracted_suggestion'] for r in REVIEWS_STORAGE if r['extracted_suggestion']]
                 if suggestions:
-                    cluster_result = cluster_suggestions(suggestions, model=selected_model)
+                    if use_memory:
+                        cluster_result = agent_service.cluster_suggestions_with_memory(suggestions)
+                    else:
+                        cluster_result = cluster_suggestions(suggestions, model=selected_model)
                     
                     # Assign cluster IDs
                     for cluster in cluster_result.get('clusters', []):
@@ -254,12 +333,21 @@ def extract_suggestions(request):
             except Exception as e:
                 logger.error(f"Clustering error: {str(e)}")
         
-        return Response({
+        response_data = {
             'message': f'Successfully processed {processed_count} reviews',
             'processed_count': processed_count,
             'total_count': len(REVIEWS_STORAGE),
-            'reviews': REVIEWS_STORAGE
-        }, status=status.HTTP_200_OK)
+            'reviews': REVIEWS_STORAGE,
+            'memory_enabled': use_memory,
+            'session_id': session_id if use_memory else None
+        }
+        
+        # Add memory stats if memory is enabled
+        if use_memory and session_id:
+            memory_stats = get_memory_manager().get_memory_stats(session_id=session_id)
+            response_data['memory_stats'] = memory_stats
+        
+        return Response(response_data, status=status.HTTP_200_OK)
         
     except Exception as e:
         logger.error(f"Error in extract_suggestions: {str(e)}")
@@ -267,7 +355,7 @@ def extract_suggestions(request):
 
 @api_view(['POST'])
 def submit_feedback(request):
-    """Submit feedback and immediately improve prompt + re-extract suggestions"""
+    """Submit feedback and immediately improve prompt + re-extract suggestions with optional memory"""
     global CURRENT_EXTRACTION_PROMPT, PROMPT_VERSION, REVIEWS_STORAGE, FEEDBACK_HISTORY
     
     try:
@@ -278,6 +366,20 @@ def submit_feedback(request):
         accuracy_comment = data.get('accuracy_comment', '')
         needs_improvement = data.get('needs_improvement') == 'true' or data.get('needs_improvement') is True
         improvement_comment = data.get('improvement_comment', '')
+        
+        # Get memory preference and session ID
+        # Check request data first, then session
+        use_memory = request.data.get('use_memory', False)
+        if isinstance(use_memory, str):
+            use_memory = use_memory.lower() in ('true', '1', 'yes', 'on')
+        
+        # If not in request, check session
+        if not use_memory:
+            use_memory = get_memory_preference(request)
+        
+        session_id = get_session_id(request) if use_memory else None
+        
+        logger.info(f"Feedback submission - use_memory: {use_memory}, session_id: {session_id}")
         
         # Find the review
         review = None
@@ -308,6 +410,30 @@ def submit_feedback(request):
         }
         FEEDBACK_HISTORY.append(feedback_entry)
         
+        # Store feedback in memory if enabled
+        if use_memory and session_id:
+            try:
+                agent_service = create_agent_service(
+                    use_memory=True,
+                    session_id=session_id,
+                    model=request.data.get('model', settings.DEFAULT_MODEL)
+                )
+                agent_service.process_with_memory_feedback(
+                    review['text'],
+                    review['extracted_suggestion'] or '',
+                    {
+                        'is_accurate': is_accurate,
+                        'accuracy_comment': accuracy_comment,
+                        'needs_improvement': needs_improvement,
+                        'improvement_comment': improvement_comment
+                    }
+                )
+                logger.info(f"Stored feedback in memory for session {session_id}")
+            except Exception as e:
+                logger.error(f"Failed to store feedback in memory: {str(e)}")
+                import traceback
+                logger.error(f"Traceback: {traceback.format_exc()}")
+        
         # IMMEDIATE TRAINING - improve prompt after every feedback
         if FEEDBACK_HISTORY:
             # Store old prompt for comparison
@@ -328,15 +454,39 @@ def submit_feedback(request):
             selected_model = request.data.get('model', settings.DEFAULT_MODEL)
             re_extracted_count = 0
             
+            # Create agent service if memory is enabled
+            agent_service = None
+            if use_memory and session_id:
+                agent_service = create_agent_service(
+                    use_memory=True,
+                    session_id=session_id,
+                    model=selected_model
+                )
+            
             for r in REVIEWS_STORAGE:
                 try:
                     logger.info(f"Re-extracting suggestion for review {r['id']} with model {selected_model}")
                     logger.info(f"Current prompt: {CURRENT_EXTRACTION_PROMPT[:100]}...")
-                    new_suggestion = extract_suggestion(
-                        r['text'], 
-                        model=selected_model, 
-                        custom_prompt=CURRENT_EXTRACTION_PROMPT
-                    )
+                    
+                    # Use custom model if selected
+                    if selected_model == 'custom_model':
+                        from model_loader.model_loader import get_model
+                        # For custom model, we'll use a different approach
+                        # This is a placeholder - you might want to implement custom model inference here
+                        new_suggestion = f"[Custom Model] Re-extracted from: {r['text'][:50]}..."
+                    else:
+                        # Use agent service with memory if enabled
+                        if agent_service:
+                            new_suggestion = agent_service.extract_suggestion_with_memory(
+                                r['text'],
+                                custom_prompt=CURRENT_EXTRACTION_PROMPT
+                            )
+                        else:
+                            new_suggestion = extract_suggestion(
+                                r['text'], 
+                                model=selected_model, 
+                                custom_prompt=CURRENT_EXTRACTION_PROMPT
+                            )
                     r['extracted_suggestion'] = new_suggestion
                     r['updated_at'] = pd.Timestamp.now().isoformat()
                     re_extracted_count += 1
@@ -346,7 +496,7 @@ def submit_feedback(request):
                     logger.error(f"Current prompt: {CURRENT_EXTRACTION_PROMPT}")
                     # Don't break the loop, continue with other reviews
             
-            return Response({
+            response_data = {
                 'message': f'Feedback submitted! Prompt improved using {len(FEEDBACK_HISTORY)} feedback entries and {re_extracted_count} suggestions re-extracted.',
                 'review': review,
                 'prompt_improved': True,
@@ -365,8 +515,17 @@ def submit_feedback(request):
                     'version': PROMPT_VERSION
                 },
                 're_extracted_count': re_extracted_count,
-                'reviews': REVIEWS_STORAGE
-            }, status=status.HTTP_200_OK)
+                'reviews': REVIEWS_STORAGE,
+                'memory_enabled': use_memory,
+                'session_id': session_id if use_memory else None
+            }
+            
+            # Add memory stats if memory is enabled
+            if use_memory and session_id:
+                memory_stats = get_memory_manager().get_memory_stats(session_id=session_id)
+                response_data['memory_stats'] = memory_stats
+            
+            return Response(response_data, status=status.HTTP_200_OK)
         
     except Exception as e:
         import traceback
@@ -419,7 +578,204 @@ def get_dashboard_data(request):
 @api_view(['GET'])
 def get_available_models(request):
     """Get available AI models"""
+    # Add custom model to the list if it exists
+    models = list(settings.AVAILABLE_MODELS)
+    models.append('custom_model')  # Add custom model option
+    
     return Response({
-        'models': settings.AVAILABLE_MODELS,
+        'models': models,
         'default_model': settings.DEFAULT_MODEL
     })
+
+@api_view(['POST'])
+def set_memory_preference(request):
+    """Set memory usage preference for the current session"""
+    try:
+        use_memory = request.data.get('use_memory', False)
+        
+        # Convert string values to boolean
+        if isinstance(use_memory, str):
+            use_memory = use_memory.lower() in ('true', '1', 'yes', 'on')
+        
+        session_id = get_session_id(request)
+        
+        # Store preference in session
+        if hasattr(request, 'session'):
+            request.session['agent_use_memory'] = bool(use_memory)
+        
+        # Store in memory manager (with error handling)
+        try:
+            memory_manager = get_memory_manager()
+            memory_manager.set_user_preference(session_id, 'memory_enabled', bool(use_memory))
+        except Exception as e:
+            logger.warning(f"Could not store preference in memory manager: {str(e)}")
+            # Continue anyway - session preference is still set
+        
+        return Response({
+            'success': True,
+            'use_memory': bool(use_memory),
+            'session_id': session_id,
+            'message': f'Memory preference set to: {"enabled" if use_memory else "disabled"}'
+        })
+    except Exception as e:
+        logger.error(f"Error in set_memory_preference: {str(e)}")
+        import traceback
+        logger.error(f"Traceback: {traceback.format_exc()}")
+        return Response({
+            'success': False,
+            'error': str(e),
+            'message': 'Failed to set memory preference'
+        }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+@api_view(['GET'])
+def get_memory_stats(request):
+    """Get memory statistics for the current session"""
+    try:
+        use_memory = get_memory_preference(request)
+        session_id = get_session_id(request) if use_memory else None
+        
+        if not use_memory or not session_id:
+            return Response({
+                'memory_enabled': False,
+                'message': 'Memory is not enabled for this session'
+            })
+        
+        try:
+            memory_manager = get_memory_manager()
+            stats = memory_manager.get_memory_stats(session_id=session_id)
+            
+            return Response({
+                'memory_enabled': True,
+                'session_id': session_id,
+                'stats': stats
+            })
+        except Exception as e:
+            logger.warning(f"Could not get memory stats: {str(e)}")
+            return Response({
+                'memory_enabled': True,
+                'session_id': session_id,
+                'stats': {
+                    'total_entries': 0,
+                    'type_distribution': {},
+                    'max_size': 1000,
+                    'current_size': 0
+                },
+                'warning': 'Memory stats unavailable - database may not be initialized'
+            })
+    except Exception as e:
+        logger.error(f"Error in get_memory_stats: {str(e)}")
+        return Response({
+            'memory_enabled': False,
+            'message': 'Memory is not available',
+            'error': str(e)
+        }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+@api_view(['POST'])
+def clear_memory(request):
+    """Clear memory for the current session or all sessions"""
+    session_id = get_session_id(request)
+    clear_all = request.data.get('clear_all', False)
+    
+    memory_manager = get_memory_manager()
+    
+    if clear_all:
+        cleared = memory_manager.clear_memory()
+        message = f'Cleared all memory ({cleared} entries)'
+    else:
+        cleared = memory_manager.clear_memory(session_id=session_id)
+        message = f'Cleared memory for session {session_id} ({cleared} entries)'
+    
+    return Response({
+        'success': True,
+        'cleared_count': cleared,
+        'message': message
+    })
+
+@api_view(['GET'])
+def get_memory_data(request):
+    """Get all memory data from SQLite and ChromaDB for viewing"""
+    try:
+        memory_manager = get_memory_manager()
+        
+        # Get all entries from SQLite (no session filter, no limit to see everything)
+        # First try with no filters to get all entries
+        sqlite_entries = memory_manager.get_relevant_memories(
+            entry_type=None,
+            session_id=None,
+            limit=10000,
+            lookback_hours=None
+        )
+        
+        logger.info(f"Retrieved {len(sqlite_entries)} memory entries from SQLite")
+        
+        # Get all embeddings from ChromaDB
+        chromadb_entries = []
+        chromadb_count = 0
+        if memory_manager.vector_store:
+            try:
+                logger.info(f"Vector store available, accessing ChromaDB collection...")
+                # Get collection count first
+                chromadb_count = memory_manager.vector_store.collection.count()
+                logger.info(f"ChromaDB collection 'memory_entries' count: {chromadb_count}")
+                
+                # Get all embeddings (use count to verify)
+                if chromadb_count > 0:
+                    try:
+                        # Use helper method that handles GetResult conversion
+                        all_embeddings = memory_manager.vector_store.get_all_embeddings(limit=None)
+                        
+                        ids_list = all_embeddings.get('ids', [])
+                        documents_list = all_embeddings.get('documents', [])
+                        metadatas_list = all_embeddings.get('metadatas', [])
+                        
+                        logger.info(f"ChromaDB data: {len(ids_list)} ids, {len(documents_list)} documents, {len(metadatas_list)} metadatas")
+                        
+                        if ids_list and len(ids_list) > 0:
+                            for i, embedding_id in enumerate(ids_list):
+                                chromadb_entries.append({
+                                    'embedding_id': embedding_id,
+                                    'document': documents_list[i] if i < len(documents_list) else None,
+                                    'metadata': metadatas_list[i] if i < len(metadatas_list) else {}
+                                })
+                            logger.info(f"Retrieved {len(chromadb_entries)} entries from ChromaDB (collection count: {chromadb_count})")
+                        else:
+                            logger.warning(f"ChromaDB collection has count {chromadb_count} but get_all_embeddings() returned no ids")
+                    except Exception as get_error:
+                        logger.error(f"Error calling get_all_embeddings(): {str(get_error)}")
+                        import traceback
+                        logger.error(f"get_all_embeddings() error traceback: {traceback.format_exc()}")
+                else:
+                    logger.info(f"ChromaDB collection is empty (count: 0). Vector store path: {memory_manager.vector_store.client._settings.path if hasattr(memory_manager.vector_store, 'client') else 'unknown'}")
+            except Exception as e:
+                logger.error(f"Could not fetch ChromaDB entries: {str(e)}")
+                import traceback
+                logger.error(f"ChromaDB error traceback: {traceback.format_exc()}")
+        else:
+            logger.warning("Vector store not available (memory_manager.vector_store is None)")
+        
+        # Get memory stats
+        try:
+            stats = memory_manager.get_memory_stats(session_id=None)
+        except Exception as e:
+            logger.warning(f"Could not get memory stats: {str(e)}")
+            stats = {'error': str(e)}
+        
+        return Response({
+            'sqlite_entries': sqlite_entries,
+            'chromadb_entries': chromadb_entries,
+            'stats': stats,
+            'total_sqlite_entries': len(sqlite_entries),
+            'total_chromadb_entries': len(chromadb_entries)
+        })
+    except Exception as e:
+        logger.error(f"Error in get_memory_data: {str(e)}")
+        import traceback
+        logger.error(f"Traceback: {traceback.format_exc()}")
+        return Response({
+            'error': str(e),
+            'sqlite_entries': [],
+            'chromadb_entries': [],
+            'stats': {},
+            'total_sqlite_entries': 0,
+            'total_chromadb_entries': 0
+        }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)

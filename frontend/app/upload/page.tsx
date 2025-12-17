@@ -6,6 +6,7 @@ import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { apiService } from '@/lib/api';
 import type { UploadResponse, ProcessResponse } from '@/lib/types';
+import ModelUpload from '@/components/ModelUpload';
 
 const uploadSchema = z.object({
   csvFile: z.any().refine((file) => {
@@ -27,6 +28,9 @@ export default function UploadPage() {
   const [error, setError] = useState<string | null>(null);
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   const [defaultModel, setDefaultModel] = useState<string>('');
+  const [useMemory, setUseMemory] = useState<boolean>(false);
+  const [memoryStats, setMemoryStats] = useState<any>(null);
+  const [memoryInitialized, setMemoryInitialized] = useState<boolean>(false);
 
   const {
     register,
@@ -43,7 +47,7 @@ export default function UploadPage() {
 
   const selectedModel = watch('selectedModel');
 
-  // Load available models on component mount
+  // Load available models and memory stats on component mount
   useEffect(() => {
     const loadModels = async () => {
       try {
@@ -56,8 +60,54 @@ export default function UploadPage() {
         console.error('Failed to load models:', error);
       }
     };
+    
+    const loadMemoryStats = async () => {
+      try {
+        const stats = await apiService.getMemoryStats();
+        if (stats.memory_enabled) {
+          setUseMemory(true);
+          setMemoryStats(stats);
+        }
+        setMemoryInitialized(true);
+      } catch (error: any) {
+        // Memory not enabled or not available
+        if (error.message?.includes('Backend server')) {
+          console.warn('Backend server not running. Memory features unavailable.');
+        } else {
+          console.log('Memory not enabled:', error);
+        }
+        setMemoryInitialized(true);
+      }
+    };
+    
     loadModels();
+    loadMemoryStats();
   }, [reset]);
+  
+  // Set memory preference when toggle changes (but not on initial load)
+  useEffect(() => {
+    if (!memoryInitialized) return; // Skip on initial load
+    
+    const setMemoryPref = async () => {
+      try {
+        await apiService.setMemoryPreference(useMemory);
+        if (useMemory) {
+          const stats = await apiService.getMemoryStats();
+          setMemoryStats(stats);
+        } else {
+          setMemoryStats(null);
+        }
+      } catch (error: any) {
+        // If backend is not running, keep the UI state but don't crash
+        if (error.message?.includes('Backend server')) {
+          console.warn('Backend server not running. Memory preference saved locally only.');
+        } else {
+          console.error('Failed to set memory preference:', error);
+        }
+      }
+    };
+    setMemoryPref();
+  }, [useMemory, memoryInitialized]);
 
   const selectedFile = watch('csvFile');
 
@@ -113,8 +163,14 @@ export default function UploadPage() {
     setError(null);
 
     try {
-      const result = await apiService.processReviews(selectedModel);
+      // Pass memory preference to API
+      const result = await apiService.processReviews(selectedModel, useMemory);
       setProcessResult(result);
+      
+      // Update memory stats if memory is enabled
+      if (useMemory && result.memory_stats) {
+        setMemoryStats(result.memory_stats);
+      }
     } catch (err: any) {
       setError(err.response?.data?.error || err.message || 'Processing failed');
     } finally {
@@ -194,6 +250,53 @@ export default function UploadPage() {
                   <p className="mt-1 text-sm text-gray-500">
                     Select the AI model to use for processing reviews
                   </p>
+                </div>
+              </div>
+
+              {/* Memory Toggle */}
+              <div className="bg-gradient-to-r from-purple-50 to-blue-50 border border-purple-200 rounded-lg p-4">
+                <div className="flex items-start justify-between">
+                  <div className="flex-1">
+                    <div className="flex items-center">
+                      <label className="flex items-center cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={useMemory}
+                          onChange={(e) => setUseMemory(e.target.checked)}
+                          className="h-5 w-5 text-purple-600 focus:ring-purple-500 border-gray-300 rounded"
+                        />
+                        <span className="ml-3">
+                          <span className="text-sm font-medium text-gray-900">
+                            🧠 Enable AI Memory (Agentic Learning)
+                          </span>
+                        </span>
+                      </label>
+                    </div>
+                    <p className="mt-2 text-sm text-gray-600">
+                      When enabled, the AI learns from your feedback and uses past experiences to improve future extractions.
+                      This creates a smarter, more personalized experience over time.
+                    </p>
+                    {useMemory && memoryStats && (
+                      <div className="mt-3 p-3 bg-white rounded border border-purple-200">
+                        <p className="text-xs font-medium text-purple-800 mb-1">Memory Status:</p>
+                        <div className="grid grid-cols-2 gap-2 text-xs text-gray-700">
+                          <div>
+                            <span className="font-medium">Entries:</span> {memoryStats.stats?.total_entries || 0}
+                          </div>
+                          <div>
+                            <span className="font-medium">Feedback:</span> {memoryStats.stats?.type_distribution?.feedback || 0}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                  {useMemory && (
+                    <div className="ml-4 flex-shrink-0">
+                      <div className="flex items-center justify-center w-12 h-12 bg-purple-100 rounded-full">
+                        <span className="text-2xl">🧠</span>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -297,11 +400,39 @@ export default function UploadPage() {
                       <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clipRule="evenodd" />
                     </svg>
                   </div>
-                  <div className="ml-3">
+                  <div className="ml-3 flex-1">
                     <p className="text-sm text-blue-800 font-medium">✅ {processResult.message}</p>
                     <p className="mt-1 text-sm text-blue-700">
                       {processResult.processed_count || 0} reviews processed
                     </p>
+                    
+                    {/* Agentic Memory Indicator */}
+                    {processResult.memory_enabled && (
+                      <div className="mt-3 p-3 bg-purple-50 border border-purple-200 rounded-md">
+                        <div className="flex items-start">
+                          <span className="text-xl mr-2">🧠</span>
+                          <div className="flex-1">
+                            <p className="text-sm font-medium text-purple-800">
+                              Agentic Memory Active
+                            </p>
+                            <p className="text-xs text-purple-700 mt-1">
+                              AI is using past feedback to enhance extractions. {processResult.memory_stats?.total_entries || 0} memories retrieved.
+                            </p>
+                            {processResult.memory_stats && (
+                              <div className="mt-2 text-xs text-purple-600">
+                                <span className="inline-block mr-3">
+                                  📊 {processResult.memory_stats.total_entries} total entries
+                                </span>
+                                <span className="inline-block">
+                                  💡 {processResult.memory_stats.type_distribution?.feedback || 0} feedback patterns
+                                </span>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                    
                     <p className="mt-2 text-sm text-blue-600 font-medium">
                       Next step: Go to "Reviews" page to see extracted suggestions and provide feedback
                     </p>
@@ -315,6 +446,18 @@ export default function UploadPage() {
               </div>
             )}
           </div>
+        </div>
+
+        {/* Custom Model Upload Section */}
+        <div className="mt-8">
+          <ModelUpload 
+            onUploadSuccess={(message) => {
+              console.log('Model upload success:', message);
+            }}
+            onUploadError={(error) => {
+              console.error('Model upload error:', error);
+            }}
+          />
         </div>
       </div>
     </div>

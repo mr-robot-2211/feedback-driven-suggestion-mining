@@ -4,11 +4,10 @@ import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 
 const navigation = [
-  { name: 'Dashboard', href: '/dashboard' },
   { name: 'Upload', href: '/upload' },
   { name: 'Reviews', href: '/reviews' },
   { name: 'Clusters', href: '/clusters' },
-  { name: 'Learning', href: '/learning' },
+  { name: 'Memory', href: '/memory' },
 ];
 
 export default function Navigation() {

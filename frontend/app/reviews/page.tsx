@@ -6,6 +6,7 @@ import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { apiService } from '@/lib/api';
 import type { Review, FeedbackRequest } from '@/lib/types';
+import ModelUpload from '@/components/ModelUpload';
 
 // Form validation schema
 const feedbackSchema = z.object({
@@ -281,6 +282,7 @@ export default function ReviewTable() {
   const [showPromptComparison, setShowPromptComparison] = useState(false);
   const [selectedModel, setSelectedModel] = useState<string>('');
   const [availableModels, setAvailableModels] = useState<{models: string[], default_model: string}>({models: [], default_model: ''});
+  const [useMemory, setUseMemory] = useState<boolean>(false);
 
   const feedbackCount = reviews.filter(r => r.feedback_val !== null).length;
 
@@ -307,9 +309,21 @@ export default function ReviewTable() {
     }
   };
 
+  const checkMemoryPreference = async () => {
+    try {
+      const stats = await apiService.getMemoryStats();
+      setUseMemory(stats.memory_enabled || false);
+    } catch (error: any) {
+      // Memory not enabled or not available
+      console.log('Memory not enabled for this session');
+      setUseMemory(false);
+    }
+  };
+
   useEffect(() => {
     fetchReviews();
     fetchAvailableModels();
+    checkMemoryPreference();
   }, []);
 
   const handleSubmitFeedback = async (feedbackData: FeedbackFormData) => {
@@ -326,6 +340,7 @@ export default function ReviewTable() {
         needs_improvement: feedbackData.needs_improvement || false,
         improvement_comment: feedbackData.improvement_comment || '',
         model: selectedModel, // Include selected model for re-extraction
+        use_memory: useMemory, // Use memory if it was enabled during upload
       };
       
       const response = await apiService.submitFeedback(apiData);
@@ -379,6 +394,70 @@ export default function ReviewTable() {
     fetchReviews();
   };
 
+  const handleDownloadCSV = async () => {
+    try {
+      // Fetch clusters to include in CSV
+      const clustersData = await apiService.getClusters();
+      
+      // Prepare CSV data combining reviews and clusters
+      const csvRows: string[] = [];
+      
+      // Add reviews section first
+      csvRows.push('=== REVIEWS DATA ===');
+      const reviewHeaders = ['ID', 'Review Text', 'Extracted Suggestion', 'Verdict', 'Cluster ID', 'Feedback Value', 'Feedback Comment', 'Needs Improvement', 'Improvement Comment', 'Created At', 'Updated At'];
+      csvRows.push(reviewHeaders.join(','));
+
+      reviews.forEach(review => {
+        const row = [
+          review.id.toString(),
+          `"${(review.text || '').replace(/"/g, '""')}"`, // Escape quotes
+          `"${(review.extracted_suggestion || '').replace(/"/g, '""')}"`,
+          review.verdict || '',
+          review.cluster_id?.toString() || '',
+          review.feedback_val !== null ? review.feedback_val.toString() : '',
+          `"${(review.feedback_comment || '').replace(/"/g, '""')}"`,
+          review.needs_improvement ? 'true' : 'false',
+          `"${(review.improvement_comment || '').replace(/"/g, '""')}"`,
+          review.created_at || '',
+          review.updated_at || ''
+        ];
+        csvRows.push(row.join(','));
+      });
+      
+      // Add separator
+      csvRows.push('');
+      csvRows.push('=== CLUSTERS DATA ===');
+      csvRows.push('Cluster ID,Number of Reviews,Number of Suggestions,Suggestions (pipe-separated),Review IDs (pipe-separated)');
+      
+      clustersData.forEach(cluster => {
+        const suggestions = cluster.suggestions.join(' | ');
+        const reviewIds = cluster.reviews.map(r => r.id.toString()).join(' | ');
+        csvRows.push([
+          cluster.cluster_id.toString(),
+          cluster.reviews.length.toString(),
+          cluster.suggestions.length.toString(),
+          `"${suggestions.replace(/"/g, '""')}"`,
+          reviewIds
+        ].join(','));
+      });
+      
+      // Create and download CSV
+      const csvContent = csvRows.join('\n');
+      const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+      const link = document.createElement('a');
+      const url = URL.createObjectURL(blob);
+      link.setAttribute('href', url);
+      link.setAttribute('download', `reviews_and_clusters_${new Date().toISOString().split('T')[0]}.csv`);
+      link.style.visibility = 'hidden';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    } catch (err: any) {
+      console.error('Failed to download CSV:', err);
+      alert('Failed to download CSV. Please try again.');
+    }
+  };
+
 
   if (loading) {
     return (
@@ -423,8 +502,18 @@ export default function ReviewTable() {
                       </option>
                     ))}
                   </select>
+                  <p className="text-xs text-gray-400 mt-1">Or upload custom model below</p>
                 </div>
                 
+                <button
+                  onClick={handleDownloadCSV}
+                  className="inline-flex items-center px-4 py-2 border border-gray-300 text-sm font-medium rounded-md text-gray-700 bg-white hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 mr-2"
+                >
+                  <svg className="h-4 w-4 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+                  </svg>
+                  Download CSV
+                </button>
                 <button
                   onClick={handleRefresh}
                   className="inline-flex items-center px-4 py-2 border border-gray-300 text-sm font-medium rounded-md text-gray-700 bg-white hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500"
@@ -463,7 +552,7 @@ export default function ReviewTable() {
                     <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clipRule="evenodd" />
                   </svg>
                 </div>
-                <div className="ml-3">
+                <div className="ml-3 flex-1">
                   <p className="text-sm text-green-800">{successMessage}</p>
                 </div>
               </div>
@@ -511,14 +600,31 @@ export default function ReviewTable() {
             </table>
           </div>
 
-          {/* Summary */}
-          <div className="px-6 py-4 bg-gray-50 border-t border-gray-200">
-            <div className="flex justify-between text-sm text-gray-600">
-              <span>Total Reviews: {reviews.length}</span>
-              <span>Feedback Provided: {feedbackCount}</span>
-            </div>
+        {/* Summary */}
+        <div className="px-6 py-4 bg-gray-50 border-t border-gray-200">
+          <div className="flex justify-between text-sm text-gray-600">
+            <span>Total Reviews: {reviews.length}</span>
+            <span>Feedback Provided: {feedbackCount}</span>
           </div>
         </div>
+      </div>
+
+      {/* Custom Model Upload Section */}
+      <div className="mt-8">
+        <ModelUpload 
+          onUploadSuccess={(message) => {
+            setSuccessMessage(`🎯 ${message}`);
+            // Refresh available models after successful upload
+            fetchAvailableModels();
+            // Set the uploaded custom model as selected
+            setSelectedModel('custom_model');
+          }}
+          onUploadError={(error) => {
+            setError(`Model upload failed: ${error}`);
+          }}
+          showTitle={true}
+        />
+      </div>
 
         {/* Improvement Modal */}
         {showImprovementModal && (

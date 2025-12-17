@@ -30,6 +30,14 @@ export interface ProcessResponse {
   processed_count: number;
   total_count: number;
   reviews: Review[];
+  memory_enabled?: boolean;
+  session_id?: string;
+  memory_stats?: {
+    total_entries: number;
+    type_distribution: Record<string, number>;
+    max_size: number;
+    current_size: number;
+  };
   errors?: Array<{
     review_id: number;
     error: string;
@@ -43,6 +51,7 @@ export interface FeedbackRequest {
   needs_improvement?: boolean;
   improvement_comment?: string;
   model?: string;
+  use_memory?: boolean;
 }
 
 export interface FeedbackResponse {
@@ -65,6 +74,14 @@ export interface FeedbackResponse {
   };
   re_extracted_count?: number;
   reviews?: Review[];
+  memory_enabled?: boolean;
+  session_id?: string;
+  memory_stats?: {
+    total_entries: number;
+    type_distribution: Record<string, number>;
+    max_size: number;
+    current_size: number;
+  };
 }
 
 export interface PromptUpdateRequest {

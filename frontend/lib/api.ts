@@ -19,10 +19,19 @@ const api = axios.create({
   },
 });
 
+//watermelon are tasty
 // Response interceptor for error handling
 api.interceptors.response.use(
   (response) => response,
-  (error) => Promise.reject(error)
+  (error) => {
+    // Handle network errors more gracefully
+    if (error.code === 'ERR_NETWORK' || error.message === 'Network Error') {
+      console.error('Backend server is not running. Please start the Django server:');
+      console.error('cd backend_agent && python manage.py runserver');
+      return Promise.reject(new Error('Backend server is not accessible. Make sure Django server is running on http://localhost:8000'));
+    }
+    return Promise.reject(error);
+  }
 );
 
 export const apiService = {
@@ -42,8 +51,14 @@ export const apiService = {
     return response.data;
   },
 
-  processReviews: async (selectedModel?: string): Promise<ProcessResponse> => {
-    const data = selectedModel ? { model: selectedModel } : {};
+  processReviews: async (selectedModel?: string, useMemory?: boolean): Promise<ProcessResponse> => {
+    const data: any = {};
+    if (selectedModel) {
+      data.model = selectedModel;
+    }
+    if (useMemory !== undefined) {
+      data.use_memory = useMemory;
+    }
     const response = await api.post('/api/reviews/process/', data);
     return response.data;
   },
@@ -103,6 +118,67 @@ export const apiService = {
 
   getAvailableModels: async (): Promise<{ models: string[]; default_model: string }> => {
     const response = await api.get('/api/models/');
+    return response.data;
+  },
+
+  // Model Upload API
+  uploadCustomModel: async (file: File, inputDim: number, hiddenDim: number, outputDim: number): Promise<{ success: boolean; message: string }> => {
+    const formData = new FormData();
+    formData.append('file', file);
+    formData.append('input_dim', inputDim.toString());
+    formData.append('hidden_dim', hiddenDim.toString());
+    formData.append('output_dim', outputDim.toString());
+    
+    const response = await api.post('/api/model/upload/', formData, {
+      headers: {
+        'Content-Type': 'multipart/form-data',
+      },
+    });
+    return response.data;
+  },
+
+  // Memory management API
+  setMemoryPreference: async (useMemory: boolean): Promise<{ success: boolean; use_memory: boolean; session_id: string; message: string }> => {
+    try {
+      const response = await api.post('/api/memory/preference/', { use_memory: useMemory });
+      return response.data;
+    } catch (error: any) {
+      console.error('Failed to set memory preference:', error);
+      // Return a fallback response if backend is not available
+      if (error.message?.includes('Backend server')) {
+        throw error;
+      }
+      // For other errors, still throw but with better message
+      throw new Error(`Failed to set memory preference: ${error.message || 'Unknown error'}`);
+    }
+  },
+
+  getMemoryStats: async (): Promise<{ memory_enabled: boolean; session_id?: string; stats?: any; message?: string }> => {
+    try {
+      const response = await api.get('/api/memory/stats/');
+      return response.data;
+    } catch (error: any) {
+      // Return default response if backend is not available
+      if (error.code === 'ERR_NETWORK' || error.message === 'Network Error') {
+        return { memory_enabled: false, message: 'Backend not available' };
+      }
+      throw error;
+    }
+  },
+
+  clearMemory: async (clearAll: boolean = false): Promise<{ success: boolean; cleared_count: number; message: string }> => {
+    const response = await api.post('/api/memory/clear/', { clear_all: clearAll });
+    return response.data;
+  },
+
+  getMemoryData: async (): Promise<{
+    sqlite_entries: any[];
+    chromadb_entries: any[];
+    stats: any;
+    total_sqlite_entries: number;
+    total_chromadb_entries: number;
+  }> => {
+    const response = await api.get('/api/memory/data/');
     return response.data;
   },
 
